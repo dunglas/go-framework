@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // Mercure publishes broadcasts to a [Mercure] hub, and authorizes
@@ -72,6 +74,9 @@ const (
 	// mercurePublishLifetime only has to outlive the request, since each
 	// publish signs its own token.
 	mercurePublishLifetime = 5 * time.Minute
+	// mercureCookieLimit is the most bytes browsers keep for a cookie's
+	// name and value.
+	mercureCookieLimit = 4096
 )
 
 // Validate checks that the connection's URLs, secrets, cookie name, and
@@ -127,6 +132,9 @@ func (m *Mercure) publicURL() string       { return cmp.Or(m.PublicURL, m.URL) }
 func (m *Mercure) publishSecret() string   { return cmp.Or(m.PublishSecret, m.Secret) }
 func (m *Mercure) subscribeSecret() string { return cmp.Or(m.SubscribeSecret, m.Secret) }
 func (m *Mercure) topicPrefix() string     { return cmp.Or(m.TopicPrefix, "https://laravel.alt/echo/") }
+func (m *Mercure) expiration() time.Duration {
+	return cmp.Or(m.SubscribeExpiration, 5*time.Minute)
+}
 
 func (m *Mercure) cookieName() string {
 	if m.CookieName != "" {
@@ -179,7 +187,7 @@ func (m *Mercure) Publish(ctx context.Context, message Message) error {
 			guarded = append(guarded, channel)
 		}
 	}
-	token, err := m.token(m.publishSecret(), m.URL, "", mercurePublishLifetime, []mercureGrant{{
+	token, err := m.token(m.publishSecret(), m.URL, false, "", mercurePublishLifetime, []mercureGrant{{
 		Type: mercureAuthorizationDetail, Actions: []string{"publish"}, Topics: []mercureTopic{{Match: "*"}},
 	}})
 	if err != nil {
@@ -256,6 +264,24 @@ func (m *Mercure) channelTopic(channel string) string {
 	return m.topicPrefix() + "channel/" + rawURLEncode(channel)
 }
 
+// whisperTopic is the only topic a channel's subscribers may publish to, so
+// they can't forge the server's events.
+func (m *Mercure) whisperTopic(channel string) string {
+	return m.topicPrefix() + "whisper/" + rawURLEncode(channel)
+}
+
+// subscriptionPattern is the URL Pattern that matches a presence channel's
+// subscribers in the hub's subscriptions API, which Echo reads its members
+// from.
+func (m *Mercure) subscriptionPattern(channel string) string {
+	path := mercureWellKnown
+	if u, err := url.Parse(m.publicURL()); err == nil && strings.Trim(u.EscapedPath(), "/") != "" {
+		path = strings.TrimRight(u.EscapedPath(), "/")
+	}
+
+	return path + "/subscriptions/:match_type/" + rawURLEncode(m.channelTopic(channel)) + "{/:subscriber}?"
+}
+
 // rawURLEncode escapes every byte but ASCII letters, digits, and - _ . ~,
 // as PHP's rawurlencode does, so a name stays one path segment and matches
 // Echo's topics.
@@ -287,16 +313,17 @@ type mercureClaims struct {
 	AuthorizationDetails []mercureGrant `json:"authorization_details,omitzero"`
 }
 
-// token signs an RFC 9068 access token for the hub URL it's sent to. An
-// empty subject uses the issuer, the application itself.
-func (m *Mercure) token(secret, hub, subject string, lifetime time.Duration, grants []mercureGrant) (string, error) {
+// token signs an RFC 9068 access token for the hub URL it's sent to, by a
+// browser or by Go's HTTP client. An empty subject uses the issuer, the
+// application itself.
+func (m *Mercure) token(secret, hub string, browser bool, subject string, lifetime time.Duration, grants []mercureGrant) (string, error) {
 	newHash, _, ok := m.algorithm()
 	if !ok {
 		return "", fmt.Errorf("broadcast: Mercure's algorithm %q isn't HS256, HS384, or HS512", m.Algorithm)
 	}
 	audience := m.Audience
 	if audience == "" {
-		audience = resourceIdentifier(hub, false)
+		audience = resourceIdentifier(hub, browser)
 	}
 	issuer := cmp.Or(m.Issuer, m.URL)
 	now := time.Now().Unix()
@@ -345,4 +372,165 @@ func resourceIdentifier(hub string, browser bool) string {
 	}
 
 	return u.Scheme + "://" + host + mercureWellKnown
+}
+
+// Subscription is a channel of a Mercure authorization request, with the
+// application's answer.
+type Subscription struct {
+	// Name is the channel's full name as the browser sent it.
+	Name string
+	// Channel is the channel Name parses to. A public channel needs no grant.
+	Channel Channel
+	// Member joins a presence channel.
+	Member *Member
+	// Denied refuses the channel.
+	Denied bool
+}
+
+// MercureGrant is the response to a Mercure authorization request, which
+// Echo's mercure connector reads. Cookie carries the hub's access token.
+type MercureGrant struct {
+	Channels     []MercureChannel `json:"channel_names"`
+	ExpiresIn    int64            `json:"expires_in"`
+	TopicPrefix  string           `json:"topic_prefix"`
+	ClientEvents bool             `json:"client_events"`
+	Cookie       *http.Cookie     `json:"-"`
+}
+
+// MercureChannel reports whether a channel of a Mercure authorization
+// request was denied.
+type MercureChannel struct {
+	Name   string `json:"name"`
+	Denied bool   `json:"denied,omitzero"`
+}
+
+// IsMercure reports whether b authorizes subscriptions through a Mercure
+// hub, which [Broadcaster.AuthorizeMercure] does.
+func (b *Broadcaster) IsMercure() bool {
+	conn, err := b.connection(b.connectionName())
+	if err != nil {
+		return false
+	}
+	_, ok := conn.(interface{ mercure() *Mercure })
+
+	return ok
+}
+
+// AuthorizeMercure grants the subscriptions that weren't denied in one
+// subscriber cookie for the hub that b's connection names. host is the
+// application's host, which decides the cookie's domain, and subject
+// identifies the user, or is empty for a guest. Each private or presence
+// channel also gets a whisper topic its subscribers may publish to, unless
+// client events are disabled.
+//
+// AuthorizeMercure returns an error if the connection isn't a [Mercure]
+// connection (with HTTP status 403), the hub doesn't share a registrable
+// domain with host, or the token outgrows a browser cookie.
+func (b *Broadcaster) AuthorizeMercure(host, subject string, subscriptions []Subscription) (MercureGrant, error) {
+	conn, err := b.connection(b.connectionName())
+	if err != nil {
+		return MercureGrant{}, err
+	}
+	connection, ok := conn.(interface{ mercure() *Mercure })
+	if !ok {
+		return MercureGrant{}, statusError{http.StatusForbidden, fmt.Sprintf("broadcast: the connection %q isn't a Mercure connection", b.connectionName())}
+	}
+	m := connection.mercure()
+	if err := m.Validate(); err != nil {
+		return MercureGrant{}, err
+	}
+
+	channels := make([]MercureChannel, 0, len(subscriptions))
+	var private, whispers []mercureTopic
+	var grants []mercureGrant
+	for _, subscription := range subscriptions {
+		channels = append(channels, MercureChannel{Name: subscription.Name, Denied: subscription.Denied})
+		if subscription.Denied || subscription.Channel.kind == PublicChannel {
+			continue
+		}
+		name := subscription.Channel.String()
+		topic := mercureTopic{Match: m.channelTopic(name)}
+		if subscription.Channel.kind == PresenceChannel {
+			if subscription.Member == nil || subscription.Member.ID == "" {
+				return MercureGrant{}, errors.New("broadcast: a presence channel's member needs an ID")
+			}
+			grants = append(grants, mercureGrant{
+				Type:    mercureAuthorizationDetail,
+				Actions: []string{"subscribe"},
+				Topics:  []mercureTopic{topic, {Match: m.subscriptionPattern(name), MatchType: "urlpattern"}},
+				Payload: map[string]any{"user_id": subscription.Member.ID, "user_info": subscription.Member.Info},
+			})
+		} else {
+			private = append(private, topic)
+		}
+		whispers = append(whispers, mercureTopic{Match: m.whisperTopic(name)})
+	}
+	if len(private) > 0 {
+		grants = append([]mercureGrant{{Type: mercureAuthorizationDetail, Actions: []string{"subscribe"}, Topics: private}}, grants...)
+	}
+	if !m.DisableClientEvents && len(whispers) > 0 {
+		grants = append(grants, mercureGrant{Type: mercureAuthorizationDetail, Actions: []string{"subscribe", "publish"}, Topics: whispers})
+	}
+
+	public := m.publicURL()
+	token, err := m.token(m.subscribeSecret(), public, true, cmp.Or(subject, "anonymous"), m.expiration(), grants)
+	if err != nil {
+		return MercureGrant{}, err
+	}
+	// Browsers drop a larger cookie silently, which would leave every grant unused.
+	if len(m.cookieName())+len("=")+len(token) > mercureCookieLimit {
+		return MercureGrant{}, fmt.Errorf("broadcast: the Mercure token for these %d channels exceeds the %d-byte limit of browser cookies", len(channels), mercureCookieLimit)
+	}
+	hub, err := url.Parse(public)
+	if err != nil {
+		return MercureGrant{}, err
+	}
+	domain, err := mercureCookieDomain(host, hub.Hostname())
+	if err != nil {
+		return MercureGrant{}, err
+	}
+
+	return MercureGrant{
+		Channels:     channels,
+		ExpiresIn:    int64(m.expiration() / time.Second),
+		TopicPrefix:  m.topicPrefix(),
+		ClientEvents: !m.DisableClientEvents,
+		Cookie: &http.Cookie{
+			Name:     m.cookieName(),
+			Value:    token,
+			Path:     cmp.Or(hub.EscapedPath(), "/"),
+			Domain:   domain,
+			MaxAge:   int(m.expiration() / time.Second),
+			Secure:   hub.Scheme == "https",
+			HttpOnly: true,
+			SameSite: http.SameSiteStrictMode,
+		},
+	}, nil
+}
+
+// mercureCookieDomain returns the Domain of the subscriber cookie, so a hub
+// on a sibling or child domain still receives it, or an empty string when
+// the hub has the application's host.
+func mercureCookieDomain(host, hub string) (string, error) {
+	host, hub = strings.ToLower(host), strings.ToLower(hub)
+	if hub == host {
+		return "", nil
+	}
+	// Browsers refuse a cookie for a public suffix, such as co.uk.
+	registrable, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		registrable = host
+	}
+	segments := strings.Split(host, ".")
+	for start := range segments {
+		domain := strings.Join(segments[start:], ".")
+		if len(domain) < len(registrable) {
+			break
+		}
+		if hub == domain || strings.HasSuffix(hub, "."+domain) {
+			return domain, nil
+		}
+	}
+
+	return "", fmt.Errorf("broadcast: the Mercure hub %s doesn't share a registrable domain with the application host %s, so it can't receive the subscriber cookie: change the connection's public URL", hub, host)
 }

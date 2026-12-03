@@ -621,7 +621,8 @@ type Grant struct {
 //
 // Authorize returns an error if socket is invalid, the connection is missing,
 // member data cannot encode as JSON, or the active connection is not a
-// [Reverb] connection (in which case the error carries HTTP status 403)..
+// [Reverb] connection (in which case the error carries HTTP status 403). A
+// [Mercure] connection authorizes with [Broadcaster.AuthorizeMercure].
 func (b *Broadcaster) Authorize(socket string, channel Channel, member *Member) (Grant, error) {
 	if err := ValidateSocket(socket); err != nil {
 		return Grant{}, err

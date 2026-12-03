@@ -47,9 +47,11 @@ func mercureToken(t *testing.T, token string) map[string]any {
 }
 
 func TestMercureTopicsEncodeChannelNamesIntoASinglePathSegment(t *testing.T) {
-	m := &Mercure{}
+	m := &Mercure{URL: "https://example.com/hub/"}
 	for got, want := range map[string]string{
 		m.channelTopic("private-orders.1=a@b,c;d/e"): "https://laravel.alt/echo/channel/private-orders.1%3Da%40b%2Cc%3Bd%2Fe",
+		m.whisperTopic("presence-room.7"):            "https://laravel.alt/echo/whisper/presence-room.7",
+		m.subscriptionPattern("presence-room.7"):     "/hub/subscriptions/:match_type/https%3A%2F%2Flaravel.alt%2Fecho%2Fchannel%2Fpresence-room.7{/:subscriber}?",
 	} {
 		if got != want {
 			t.Errorf("got %s, want %s", got, want)
@@ -211,6 +213,28 @@ func TestMercureExcludesTheSocketsThatEchosConnectorGenerates(t *testing.T) {
 	}
 	if err := b.SendNow(ExceptSocket(ctx, "a/b"), Public("news"), "OrderShipped", map[string]any{}); err == nil {
 		t.Error("a Mercure connection accepts the socket a/b")
+	}
+}
+
+func TestTheMercureCookieReachesHubsOnTheApplicationsRegistrableDomain(t *testing.T) {
+	for _, test := range []struct{ host, hub, domain string }{
+		{"example.com", "example.com", ""},
+		{"example.com", "mercure.example.com", "example.com"},
+		{"app.example.com", "mercure.example.com", "example.com"},
+		{"app.example.co.uk", "hub.example.co.uk", "example.co.uk"},
+		{"localhost", "localhost", ""},
+	} {
+		if domain, err := mercureCookieDomain(test.host, test.hub); err != nil || domain != test.domain {
+			t.Errorf("the cookie of %s for a hub on %s has the domain %q (%v), want %q", test.host, test.hub, domain, err, test.domain)
+		}
+	}
+	for _, test := range []struct{ host, hub string }{
+		{"app.example.co.uk", "hub.other.co.uk"},
+		{"example.com", "example.org"},
+	} {
+		if domain, err := mercureCookieDomain(test.host, test.hub); err == nil {
+			t.Errorf("the cookie of %s for a hub on %s has the domain %q", test.host, test.hub, domain)
+		}
 	}
 }
 
