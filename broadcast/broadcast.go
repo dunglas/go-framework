@@ -1,5 +1,6 @@
-// Package broadcast sends application events to browsers over WebSockets so
-// pages update when an order ships or a teammate joins a room.
+// Package broadcast sends application events to browsers over WebSockets or
+// server-sent events so pages update when an order ships or a teammate joins
+// a room.
 //
 // An event broadcasts when it implements [Event] by defining a BroadcastOn
 // method that returns its channels. Its JSON encoding is the payload that
@@ -16,7 +17,8 @@
 //	}
 //
 // Dispatching the event with event.Dispatch broadcasts it through the
-// application's [Broadcaster], which publishes through a [Reverb] server:
+// application's [Broadcaster], which publishes through a [Reverb] server or
+// a [Mercure] hub:
 //
 //	err := event.Dispatch(r, OrderShipped{OrderID: 42, TrackingNumber: "TRACK-123"})
 //
@@ -241,7 +243,7 @@ type QueueRecorder interface {
 }
 
 // Connection publishes broadcast messages to a backend such as [Reverb],
-// [Log], [Discard], or a test fake.
+// [Mercure], [Log], [Discard], or a test fake.
 type Connection interface {
 	Publish(ctx context.Context, message Message) error
 }
@@ -496,11 +498,12 @@ func (b *Broadcaster) message(ctx context.Context, connection string, event any,
 			return Message{}, err
 		}
 	}
-	socket, err := exceptedSocket(ctx)
+	conn, err := b.connection(connection)
 	if err != nil {
 		return Message{}, err
 	}
-	if _, err := b.connection(connection); err != nil {
+	socket, err := exceptedSocket(ctx, conn)
+	if err != nil {
 		return Message{}, err
 	}
 
@@ -618,7 +621,7 @@ type Grant struct {
 //
 // Authorize returns an error if socket is invalid, the connection is missing,
 // member data cannot encode as JSON, or the active connection is not a
-// [Reverb] connection (in which case the error carries HTTP status 403).
+// [Reverb] connection (in which case the error carries HTTP status 403)..
 func (b *Broadcaster) Authorize(socket string, channel Channel, member *Member) (Grant, error) {
 	if err := ValidateSocket(socket); err != nil {
 		return Grant{}, err

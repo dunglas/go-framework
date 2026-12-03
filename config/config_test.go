@@ -59,6 +59,7 @@ func TestDefault(t *testing.T) {
 			Connection: "discard",
 			Connections: map[string]config.BroadcastConnection{
 				"reverb":  {Driver: "reverb", URL: "http://localhost:8080"},
+				"mercure": {Driver: "mercure", URL: "http://localhost:3000/.well-known/mercure"},
 				"log":     {Driver: "log"},
 				"discard": {Driver: "discard"},
 			},
@@ -225,6 +226,9 @@ func TestFromEnv(t *testing.T) {
 		"SLACK_CLIENT_SECRET":          "client-secret",
 		"BROADCAST_QUEUE_CONNECTION":   "database",
 		"BROADCAST_QUEUE":              "broadcasts",
+		"MERCURE_URL":                  "http://mercure/.well-known/mercure",
+		"MERCURE_PUBLIC_URL":           "https://orders.test/.well-known/mercure",
+		"MERCURE_JWT_SECRET":           "mercure-secret",
 		"REDIS_URL":                    "rediss://app:secret@redis.internal:6380",
 		"SEARCH_ENGINE":                "Meilisearch",
 		"SEARCH_PREFIX":                "orders_",
@@ -309,6 +313,7 @@ func TestFromEnv(t *testing.T) {
 			Connection: "reverb",
 			Connections: map[string]config.BroadcastConnection{
 				"reverb":  {Driver: "reverb", AppID: "orders", Key: "orders-key", Secret: "orders-secret", URL: "https://[::1]:6001"},
+				"mercure": {Driver: "mercure", Secret: "mercure-secret", URL: "http://mercure/.well-known/mercure", Mercure: config.Mercure{PublicURL: "https://orders.test/.well-known/mercure"}},
 				"log":     {Driver: "log"},
 				"discard": {Driver: "discard"},
 			},
