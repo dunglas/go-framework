@@ -23,6 +23,22 @@ func WrapHandler(handler http.Handler) Handler {
 	}
 }
 
+// WrapStreamHandler adapts a standard [http.Handler] that streams for as long
+// as its client stays, such as a server-sent events endpoint. Unlike
+// [WrapHandler], it cancels the request when the server begins shutting
+// down, so the handler ends instead of holding the shutdown up.
+func WrapStreamHandler(handler http.Handler) Handler {
+	return func(r *Request) *Response {
+		res := newResponse("", nil)
+		res.stream = func(w http.ResponseWriter, _ *Request) {
+			defer r.cancelOnStop()()
+			handler.ServeHTTP(w, r.Request)
+		}
+
+		return res
+	}
+}
+
 // WrapMiddleware adapts a standard net/http middleware function into a
 // [Middleware]:
 //

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"time"
 
 	"go.laravel.com/broadcast"
@@ -12,11 +13,12 @@ import (
 	"go.laravel.com/queue"
 )
 
-// newBroadcaster returns the broadcaster config.Broadcasting describes. The
-// default connection must work when the application starts. Another
-// connection that can't fails each broadcast through it. Queued broadcasts
-// go to the application's queue.
-func newBroadcaster(cfg *config.Config, logger *slog.Logger, app *App) (*broadcast.Broadcaster, error) {
+// newBroadcaster returns the broadcaster config.Broadcasting describes, with
+// the connections packages registered in place of the configured ones of the
+// same name. The default connection must work when the application starts.
+// Another connection that can't fails each broadcast through it. Queued
+// broadcasts go to the application's queue.
+func newBroadcaster(cfg *config.Config, logger *slog.Logger, app *App, registered map[string]broadcast.Connection) (*broadcast.Broadcaster, error) {
 	settings := cfg.Broadcasting
 	connections := map[string]broadcast.Connection{}
 	for name, connection := range settings.Connections {
@@ -29,22 +31,41 @@ func newBroadcaster(cfg *config.Config, logger *slog.Logger, app *App) (*broadca
 				URL:     connection.URL,
 				Timeout: connection.Timeout,
 			}
+		case "mercure":
+			settings := connection.Mercure
+			connections[name] = &broadcast.Mercure{
+				URL:                 connection.URL,
+				PublicURL:           settings.PublicURL,
+				Secret:              connection.Secret,
+				PublishSecret:       settings.PublishSecret,
+				SubscribeSecret:     settings.SubscribeSecret,
+				Algorithm:           settings.Algorithm,
+				Issuer:              cmp.Or(settings.Issuer, cfg.App.URL),
+				Audience:            settings.Audience,
+				SubscribeExpiration: settings.SubscribeExpiration,
+				TopicPrefix:         settings.TopicPrefix,
+				DisableClientEvents: settings.DisableClientEvents,
+				CookieName:          settings.CookieName,
+				Timeout:             connection.Timeout,
+			}
 		case "log":
 			connections[name] = broadcast.Log{Logger: logger}
 		case "discard":
 			connections[name] = broadcast.Discard{}
 		default:
-			return nil, fmt.Errorf("laravel: the broadcast connection %s has the driver %q, which isn't one: use reverb, log, or discard", name, connection.Driver)
+			return nil, fmt.Errorf("laravel: the broadcast connection %s has the driver %q, which isn't one: use reverb, mercure, log, or discard", name, connection.Driver)
 		}
 	}
+
+	maps.Copy(connections, registered)
 
 	connectionName := cmp.Or(settings.Connection, "discard")
 	def, ok := connections[connectionName]
 	if !ok {
-		return nil, fmt.Errorf("laravel: BROADCAST_CONNECTION is set to %q, which isn't a broadcast connection: use reverb, log, or discard, or add it to config.Broadcasting.Connections", connectionName)
+		return nil, fmt.Errorf("laravel: BROADCAST_CONNECTION is set to %q, which isn't a broadcast connection: use reverb, mercure, log, or discard, or add it to config.Broadcasting.Connections", connectionName)
 	}
-	if reverb, ok := def.(*broadcast.Reverb); ok {
-		if err := reverb.Validate(); err != nil {
+	if validated, ok := def.(interface{ Validate() error }); ok {
+		if err := validated.Validate(); err != nil {
 			return nil, fmt.Errorf("laravel: BROADCAST_CONNECTION is set to %s: %w", connectionName, err)
 		}
 	}

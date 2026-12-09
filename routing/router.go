@@ -150,12 +150,24 @@ func (rt *Router) Match(methods []string, uri string, handler web.Handler) *Rout
 // The handler writes directly to the response writer and reads the request
 // body itself without automatic input parsing.
 func (rt *Router) Handle(pattern string, handler http.Handler) *Route {
+	return rt.handle(pattern, handler, web.WrapHandler(handler))
+}
+
+// HandleStream registers a standard [http.Handler] that streams for as long
+// as its client stays, such as a server-sent events endpoint, like
+// [Router.Handle]. The route has no timeout, and its request is canceled when
+// the server begins shutting down, so the stream doesn't hold the shutdown up.
+func (rt *Router) HandleStream(pattern string, handler http.Handler) *Route {
+	return rt.handle(pattern, handler, web.WrapStreamHandler(handler)).Timeout(0)
+}
+
+func (rt *Router) handle(pattern string, handler http.Handler, wrapped web.Handler) *Route {
 	var methods []string
 	if method, uri, ok := strings.Cut(pattern, " "); ok {
 		methods, pattern = []string{method}, strings.TrimSpace(uri)
 	}
 
-	route := rt.Match(methods, pattern, web.WrapHandler(handler))
+	route := rt.Match(methods, pattern, wrapped)
 	route.action = fmt.Sprintf("%T", handler)
 	route.raw = true
 

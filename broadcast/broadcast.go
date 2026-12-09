@@ -1,5 +1,6 @@
-// Package broadcast sends application events to browsers over WebSockets so
-// pages update when an order ships or a teammate joins a room.
+// Package broadcast sends application events to browsers over WebSockets or
+// server-sent events so pages update when an order ships or a teammate joins
+// a room.
 //
 // An event broadcasts when it implements [Event] by defining a BroadcastOn
 // method that returns its channels. Its JSON encoding is the payload that
@@ -16,7 +17,8 @@
 //	}
 //
 // Dispatching the event with event.Dispatch broadcasts it through the
-// application's [Broadcaster], which publishes through a [Reverb] server:
+// application's [Broadcaster], which publishes through a [Reverb] server or
+// a [Mercure] hub:
 //
 //	err := event.Dispatch(r, OrderShipped{OrderID: 42, TrackingNumber: "TRACK-123"})
 //
@@ -36,6 +38,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -241,7 +244,7 @@ type QueueRecorder interface {
 }
 
 // Connection publishes broadcast messages to a backend such as [Reverb],
-// [Log], [Discard], or a test fake.
+// [Mercure], [Log], [Discard], or a test fake.
 type Connection interface {
 	Publish(ctx context.Context, message Message) error
 }
@@ -290,6 +293,19 @@ type Options struct {
 // New returns a [Broadcaster] configured with options.
 func New(options Options) *Broadcaster {
 	return &Broadcaster{app: &app{options: options}}
+}
+
+// Close closes the connections that hold resources, such as a hub the
+// application serves, returning their errors joined with [errors.Join].
+func (b *Broadcaster) Close() error {
+	var errs []error
+	for _, conn := range b.app.options.Connections {
+		if closer, ok := conn.(io.Closer); ok {
+			errs = append(errs, closer.Close())
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // Fake replaces the active connection with conn for all subsequent broadcasts.
@@ -491,10 +507,11 @@ func (b *Broadcaster) prepare(ctx context.Context, message Message, payload, pro
 			return Message{}, err
 		}
 	}
-	if message.Socket, err = exceptedSocket(ctx); err != nil {
+	conn, err := b.connection(message.Connection)
+	if err != nil {
 		return Message{}, err
 	}
-	if _, err := b.connection(message.Connection); err != nil {
+	if message.Socket, err = exceptedSocket(ctx, conn); err != nil {
 		return Message{}, err
 	}
 	message.Data = data
@@ -600,7 +617,8 @@ type Grant struct {
 //
 // Authorize returns an error if socket is invalid, the connection is missing,
 // member data cannot encode as JSON, or the active connection is not a
-// [Reverb] connection (in which case the error carries HTTP status 403).
+// [Reverb] connection (in which case the error carries HTTP status 403). A
+// [Mercure] connection authorizes with [Broadcaster.AuthorizeMercure].
 func (b *Broadcaster) Authorize(socket string, channel Channel, member *Member) (Grant, error) {
 	if err := ValidateSocket(socket); err != nil {
 		return Grant{}, err

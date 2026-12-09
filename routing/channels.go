@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"go.laravel.com/auth"
 	"go.laravel.com/broadcast"
 	"go.laravel.com/internal/routepattern"
 	appscope "go.laravel.com/internal/scope"
@@ -32,6 +33,11 @@ import (
 // matching pattern, so a refusal does not fall through to later patterns.
 // Subscriptions to unmatched or encrypted channels are refused with 403
 // Forbidden.
+//
+// With a Mercure connection, [Channels.Authorize] instead reads the
+// "channel_names" list of 1 to 100 channels that Echo's mercure connector
+// sends, runs each channel's callback, flags the refused channels in its
+// response, and grants the others in one cookie that the hub reads.
 type Channels struct {
 	routes     []channelRoute
 	connection string
@@ -179,6 +185,13 @@ func (c *Channels) authorize(r *web.Request) *web.Response {
 	if r.HasSession() {
 		r.Session().Reflash()
 	}
+	broadcaster := broadcast.From(r)
+	if c.connection != "" {
+		broadcaster = broadcaster.Via(c.connection)
+	}
+	if broadcaster.IsMercure() {
+		return c.authorizeMercure(r, broadcaster)
+	}
 
 	var form struct {
 		SocketID    *string `json:"socket_id"`
@@ -234,16 +247,104 @@ func (c *Channels) authorize(r *web.Request) *web.Response {
 		return refuse(r, slog.LevelInfo, wire, "the channel's callback refused the user")
 	}
 
-	broadcaster := broadcast.From(r)
-	if c.connection != "" {
-		broadcaster = broadcaster.Via(c.connection)
-	}
 	grant, err := broadcaster.Authorize(socket, channel, member)
 	if err != nil {
 		return refused(r, slog.LevelWarn, wire, err)
 	}
 
 	return web.JSON(grant)
+}
+
+// authorizeMercure authorizes every channel Echo's mercure connector has
+// joined at once, since one cookie guards its single connection to the hub.
+// A refused channel is flagged instead of failing the others.
+func (c *Channels) authorizeMercure(r *web.Request, broadcaster *broadcast.Broadcaster) *web.Response {
+	var form struct {
+		ChannelNames []string `json:"channel_names"`
+	}
+	var invalid *web.InputError
+	switch err := r.BindInto(&form); {
+	case errors.As(err, &invalid), err == nil && (len(form.ChannelNames) == 0 || len(form.ChannelNames) > 100):
+		return web.Abortf(http.StatusBadRequest, "Mercure broadcast authorization requires a `channel_names` list of 1 to 100 strings.")
+	case err != nil:
+		return web.Fail(err)
+	}
+
+	subscriptions := make([]broadcast.Subscription, 0, len(form.ChannelNames))
+	seen := map[string]bool{}
+	for _, wire := range form.ChannelNames {
+		if seen[wire] {
+			continue
+		}
+		seen[wire] = true
+		subscription, err := c.subscribe(r, wire)
+		if err != nil {
+			return web.Fail(err)
+		}
+		subscriptions = append(subscriptions, subscription)
+	}
+
+	grant, err := broadcaster.AuthorizeMercure(r.Hostname(), auth.ID(r), subscriptions)
+	if err != nil {
+		return web.Fail(err)
+	}
+	res := web.JSON(grant)
+	// Set as is, so the hub can read the token and a hub on the application's host gets a host-only cookie.
+	res.Header.Add("Set-Cookie", grant.Cookie.String())
+
+	return res
+}
+
+// subscribe runs the callback of the channel named wire, as the browser
+// sent it, and returns its answer. Only an error that doesn't refuse the
+// subscription, as [refused] decides, is returned.
+func (c *Channels) subscribe(r *web.Request, wire string) (broadcast.Subscription, error) {
+	denied := broadcast.Subscription{Name: wire, Denied: true}
+	var channel broadcast.Channel
+	switch {
+	case strings.HasPrefix(wire, "private-encrypted-"):
+		logRefusal(r, slog.LevelWarn, wire, "the Mercure connection doesn't support encrypted channels")
+		return denied, nil
+	case strings.HasPrefix(wire, "private-"):
+		channel = broadcast.Private(strings.TrimPrefix(wire, "private-"))
+	case strings.HasPrefix(wire, "presence-"):
+		channel = broadcast.Presence(strings.TrimPrefix(wire, "presence-"))
+	default:
+		return broadcast.Subscription{Name: wire, Channel: broadcast.Public(wire)}, nil
+	}
+	if channel.Validate() != nil {
+		logRefusal(r, slog.LevelWarn, wire, "it isn't a valid channel name")
+		return denied, nil
+	}
+
+	route, captures, ok := c.match(channel)
+	if !ok {
+		kind, _, _ := strings.Cut(wire, "-")
+		logRefusal(r, slog.LevelWarn, wire, fmt.Sprintf("no %s channel in Routes.Channels matches it", kind))
+		return denied, nil
+	}
+	// Each callback sees only its own channel's parameters.
+	for name, value := range captures {
+		previous := r.PathValue(name)
+		r.SetPathValue(name, value)
+		defer r.SetPathValue(name, previous)
+	}
+	member, allowed, err := route.authorize(r)
+	switch {
+	case errors.Is(err, errUnauthenticated):
+		logRefusal(r, slog.LevelInfo, wire, "the visitor isn't signed in")
+		return denied, nil
+	case err != nil && refuses(err):
+		logRefusal(r, slog.LevelInfo, wire, "the channel's callback refused it: "+err.Error())
+		return denied, nil
+	case err != nil:
+		return denied, err
+	case !allowed:
+		logRefusal(r, slog.LevelInfo, wire, "the channel's callback refused the user")
+		return denied, nil
+	}
+
+	return broadcast.Subscription{Name: wire, Channel: channel, Member: member}, nil
 }
 
 // requires is the response to a request without the field.
@@ -257,20 +358,35 @@ func requires(field string) *web.Response {
 // refuses the subscription, and the log says why at level. Any other error
 // fails the request.
 func refused(r *web.Request, level slog.Level, channel string, err error) *web.Response {
-	switch web.StatusOf(err) {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+	if refuses(err) {
 		return refuse(r, level, channel, err.Error())
 	}
 
 	return web.Fail(err)
 }
 
+// refuses reports whether err refuses a subscription instead of failing the
+// request.
+func refuses(err error) bool {
+	switch web.StatusOf(err) {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	}
+
+	return false
+}
+
 // refuse logs why the subscription to channel was refused, and responds
 // with a 403, which tells the browser nothing more.
 func refuse(r *web.Request, level slog.Level, channel, reason string) *web.Response {
-	appscope.Logger(r).Log(r, level, "broadcast subscription refused", "channel", channel, "reason", reason)
+	logRefusal(r, level, channel, reason)
 
 	return web.Abort(http.StatusForbidden)
+}
+
+// logRefusal logs why the subscription to channel was refused.
+func logRefusal(r *web.Request, level slog.Level, channel, reason string) {
+	appscope.Logger(r).Log(r, level, "broadcast subscription refused", "channel", channel, "reason", reason)
 }
 
 // match returns the first route of the channel's kind that its name

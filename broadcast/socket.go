@@ -38,17 +38,21 @@ func ToOthers(ctx context.Context) context.Context {
 }
 
 // ExceptSocket returns a copy of ctx whose broadcasts exclude socket, such as
-// "123.456". Unlike [ToOthers], it works outside an HTTP request. Passing an
-// empty string excludes nobody; passing a malformed socket ID causes
-// broadcasting to return a 400 error.
+// "123.456" for Reverb or a UUID for Mercure. Unlike [ToOthers], it works
+// outside an HTTP request. Passing an empty string excludes nobody; passing a
+// malformed socket ID causes broadcasting to return a 400 error.
 func ExceptSocket(ctx context.Context, socket string) context.Context {
 	return context.WithValue(ctx, exceptKey{}, socket)
 }
 
-func exceptedSocket(ctx context.Context) (string, error) {
+// exceptedSocket returns the socket ctx excludes, checked for conn.
+func exceptedSocket(ctx context.Context, conn Connection) (string, error) {
 	socket, _ := ctx.Value(exceptKey{}).(string)
 	if socket == "" {
 		return "", nil
+	}
+	if _, ok := conn.(interface{ mercure() *Mercure }); ok {
+		return socket, validateMercureSocket(socket)
 	}
 
 	return socket, ValidateSocket(socket)
@@ -61,6 +65,16 @@ func ValidateSocket(socket string) error {
 	left, right, found := strings.Cut(socket, ".")
 	if !found || len(socket) > 200 || !isDigits(left) || !isDigits(right) {
 		return statusError{http.StatusBadRequest, "A broadcast socket ID must have the form digits.digits."}
+	}
+
+	return nil
+}
+
+// validateMercureSocket checks a socket ID that Echo's mercure connector
+// generated, such as a UUID.
+func validateMercureSocket(socket string) error {
+	if socket == "" || len(socket) > 200 || strings.ContainsFunc(socket, func(r rune) bool { return !isAlphanumeric(r) && r != '-' && r != '.' }) {
+		return statusError{http.StatusBadRequest, "A Mercure broadcast socket ID must contain 1 to 200 ASCII letters, digits, hyphens, or dots."}
 	}
 
 	return nil

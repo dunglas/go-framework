@@ -21,6 +21,7 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/auth/social"
+	"go.laravel.com/broadcast"
 	"go.laravel.com/cache"
 	"go.laravel.com/config"
 	"go.laravel.com/console"
@@ -319,6 +320,12 @@ func TestPackageMistakesStopTheApplication(t *testing.T) {
 				app.QueueConnection("cloudflare", queue.Connection{Driver: queue.SyncDriver})
 			}),
 		}, "the queue connection cloudflare is already taken by another package"},
+		{"empty broadcast connection name", []laravel.Package{registerFunc(func(app *laravel.Registrar) { app.BroadcastConnection("", broadcast.Discard{}) })}, "the broadcast connection has no name"},
+		{"nil broadcast connection", []laravel.Package{registerFunc(func(app *laravel.Registrar) { app.BroadcastConnection("ably", nil) })}, "the broadcast connection ably is nil"},
+		{"shared broadcast connection name", []laravel.Package{
+			registerFunc(func(app *laravel.Registrar) { app.BroadcastConnection("ably", broadcast.Discard{}) }),
+			registerFunc(func(app *laravel.Registrar) { app.BroadcastConnection("ably", broadcast.Discard{}) }),
+		}, "the broadcast connection ably is already taken by another package"},
 		{"Laravel's store name", []laravel.Package{registerFunc(func(app *laravel.Registrar) { app.CacheStore("redis", cache.NewMemoryStore()) })}, `the cache store name "redis" is Laravel's`},
 		{"shared store name", []laravel.Package{
 			registerFunc(func(app *laravel.Registrar) { app.SessionStore("vault", session.NewMemoryStore(time.Hour)) }),
@@ -349,6 +356,34 @@ func TestOptionsRegisterReplacesAPackagesSearchEngine(t *testing.T) {
 	if err != nil {
 		t.Errorf("New returned %v, want the application's engine in place of the package's", err)
 	}
+}
+
+func TestAPackagesBroadcastConnectionReplacesTheConfiguredOne(t *testing.T) {
+	cfg := laraveltest.Config()
+	cfg.Broadcasting.Connection = "log"
+	var published []broadcast.Message
+	client := laraveltest.New(t, laravel.Options{
+		Config: cfg,
+		Packages: []laravel.Package{registerFunc(func(app *laravel.Registrar) {
+			app.BroadcastConnection("log", recordingConnection{&published})
+		})},
+	})
+
+	if err := broadcast.From(client.Context()).SendNow(client.Context(), broadcast.Public("orders"), "OrderShipped", map[string]int{"id": 42}); err != nil {
+		t.Fatal(err)
+	}
+	if len(published) != 1 || published[0].Name != "OrderShipped" {
+		t.Errorf("the package's connection published %+v, want the OrderShipped broadcast", published)
+	}
+}
+
+// recordingConnection records the messages it publishes.
+type recordingConnection struct{ messages *[]broadcast.Message }
+
+func (c recordingConnection) Publish(_ context.Context, message broadcast.Message) error {
+	*c.messages = append(*c.messages, message)
+
+	return nil
 }
 
 // registerFunc is a package whose Register calls the function.

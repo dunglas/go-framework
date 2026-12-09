@@ -478,7 +478,7 @@ func New(options Options) (*App, error) {
 	// Broadcasting listens first, so browsers hear of an event before slow
 	// listeners run. A failed broadcast doesn't stop them: a WebSocket push
 	// mustn't cost the email another listener sends.
-	broadcaster, broadcastErr := newBroadcaster(cfg, logger, app)
+	broadcaster, broadcastErr := newBroadcaster(cfg, logger, app, packages.broadcastConnections)
 	listeners := slices.Concat(packages.listeners, options.Listeners)
 	searcher, searchErr := search.New(search.Config{
 		Models: options.Searchable,
@@ -503,7 +503,7 @@ func New(options Options) (*App, error) {
 	}
 	proxies, proxiesErr := web.ParseProxies(m.Proxies...)
 
-	router := newRouter(cfg, m, packages, options)
+	router := newRouter(cfg, m, packages, options, broadcaster != nil && broadcaster.IsMercure())
 	public := cfg.App.PublicPath()
 
 	// app has no commands of its own yet, so these are Laravel's.
@@ -722,12 +722,15 @@ func (a *App) Context(ctx context.Context) context.Context {
 
 // Close flushes pending trace spans (up to five seconds), waits up to five
 // seconds for buffered Laravel Cloud log lines, and closes the application's
-// database pools, Redis clients, queue connections, and daily log files. It
-// returns any errors joined with [errors.Join].
+// database pools, Redis clients, queue and broadcast connections, and daily
+// log files. It returns any errors joined with [errors.Join].
 func (a *App) Close() error {
 	errs := []error{a.shutDownTracing(), a.db.Close(), a.queue.Close(), a.redis.Close()}
 	for _, conn := range a.connections {
 		errs = append(errs, conn.Close())
+	}
+	if a.broadcast != nil {
+		errs = append(errs, a.broadcast.Close())
 	}
 	if a.logs != nil {
 		errs = append(errs, a.logs.Close())

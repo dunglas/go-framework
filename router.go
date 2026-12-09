@@ -18,7 +18,7 @@ import (
 // routes and channels of its packages, then its own, each group behind its
 // middleware, followed by Laravel's routes for storage disks, workflows,
 // static files, and the packages' assets.
-func newRouter(cfg *config.Config, m *Middleware, packages *Registrar, options Options) *routing.Router {
+func newRouter(cfg *config.Config, m *Middleware, packages *Registrar, options Options, mercure bool) *routing.Router {
 	router := routing.New()
 	webRoutes, apiRoutes := slices.Clone(packages.web), slices.Clone(packages.api)
 	if options.Routes.Web != nil {
@@ -53,7 +53,8 @@ func newRouter(cfg *config.Config, m *Middleware, packages *Registrar, options O
 	if options.Routes.Channels != nil {
 		channelRoutes = append(channelRoutes, options.Routes.Channels)
 	}
-	if len(channelRoutes) > 0 {
+	// Echo's mercure connector authorizes public channels too.
+	if len(channelRoutes) > 0 || mercure {
 		channels := &routing.Channels{}
 		for _, routes := range channelRoutes {
 			routes(channels)

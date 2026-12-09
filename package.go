@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"go.laravel.com/auth/social"
+	"go.laravel.com/broadcast"
 	"go.laravel.com/cache"
 	"go.laravel.com/config"
 	"go.laravel.com/db"
@@ -73,6 +74,8 @@ type Registrar struct {
 	searchEngines    map[string]search.Engine
 	jobs             []any
 	queueConnections map[string]queue.Connection
+
+	broadcastConnections map[string]broadcast.Connection
 
 	notificationChannels []notification.Channel
 	slackActions         []slack.Action
@@ -250,6 +253,27 @@ func (r *Registrar) SearchEngine(name string, engine search.Engine) {
 			r.searchEngines = map[string]search.Engine{}
 		}
 		r.searchEngines[name] = engine
+	}
+}
+
+// BroadcastConnection registers a named [broadcast.Connection] that
+// BROADCAST_CONNECTION can select, in place of a connection of the same name
+// in config.Broadcasting.Connections. Passing an empty name, a nil
+// connection, or a name already taken by another package causes [New] to
+// return an error.
+func (r *Registrar) BroadcastConnection(name string, connection broadcast.Connection) {
+	switch {
+	case name == "":
+		r.problems = append(r.problems, errors.New("the broadcast connection has no name: give it a name, such as ably"))
+	case connection == nil:
+		r.problems = append(r.problems, fmt.Errorf("the broadcast connection %s is nil: give it a broadcast.Connection value", name))
+	case !r.app && r.broadcastConnections[name] != nil:
+		r.problems = append(r.problems, fmt.Errorf("the broadcast connection %s is already taken by another package", name))
+	default:
+		if r.broadcastConnections == nil {
+			r.broadcastConnections = map[string]broadcast.Connection{}
+		}
+		r.broadcastConnections[name] = connection
 	}
 }
 

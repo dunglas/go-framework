@@ -256,17 +256,7 @@ func (s EventStream) Response() *Response {
 func (s EventStream) send(out *flusher, r *Request) error {
 	// A producer that waits for its next event can't see the server stop,
 	// so stopping cancels the request, which the producer can see.
-	if stop := r.state.kernel.Stop; stop != nil {
-		ctx, done := context.WithCancel(r.Context())
-		defer done()
-		go func() {
-			select {
-			case <-stop:
-				r.state.cancel()
-			case <-ctx.Done():
-			}
-		}()
-	}
+	defer r.cancelOnStop()()
 
 	defer s.keepAlive(out)()
 
@@ -293,6 +283,25 @@ func (s EventStream) send(out *flusher, r *Request) error {
 	}
 
 	return writeEvent(out, r, Event{Data: "</stream>"})
+}
+
+// cancelOnStop cancels the request when the server begins shutting down,
+// until the returned function is called.
+func (r *Request) cancelOnStop() (release func()) {
+	stop := r.state.kernel.Stop
+	if stop == nil {
+		return func() {}
+	}
+	ctx, done := context.WithCancel(r.Context())
+	go func() {
+		select {
+		case <-stop:
+			r.state.cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	return done
 }
 
 // yielded sends each event that s.Events yields.
